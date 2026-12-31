@@ -32,12 +32,98 @@ jobs:
         working-directory: frontend
         run: npm ci && npm run build
 
+  # Starts the same Compose file that a server would use, with fresh images.
   stack:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: cp .env.example .env
-      - run: docker compose up -d --build
-      - run: timeout 60 bash -c 'until curl -sf localhost/api/health; do sleep 2; done'
+      - name: Build the images
+        run: |
+          docker build -f frontend/Dockerfile -t local/frontend:main .
+          docker build -f backend/Dockerfile -t local/backend:main .
+      - name: Start everything
+        run: |
+          sed 's|^IMAGE_PREFIX=.*|IMAGE_PREFIX=local|' .env.example > .env
+          docker compose -f docker-compose.prod.yml up -d --wait --wait-timeout 120
+      - name: Check the page and the API through Nginx
+        run: |
+          curl -sf localhost/ | grep '<div id="root">'
+          curl -sf localhost/api/health | grep '"version":"1.0.0"'
+      - name: Take a screenshot
+        run: |
+          google-chrome --headless --hide-scrollbars --window-size=1280,800 \
+            --virtual-time-budget=5000 --screenshot=app.png http://localhost/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: screenshot
+          path: app.png
+      - name: Stop the database, then check that the app recovers
+        run: |
+          docker compose -f docker-compose.prod.yml stop db
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost/api/health)" = 500
+          docker compose -f docker-compose.prod.yml start db
+          timeout 30 bash -c 'until curl -sf localhost/api/health; do sleep 1; done'
+          test "$(docker inspect -f '{{.RestartCount}}' "$(docker compose -f docker-compose.prod.yml ps -q backend)")" = 0
       - if: failure()
-        run: docker compose ps -a; docker compose logs backend | tail -30
+        run: |
+          docker compose -f docker-compose.prod.yml ps -a
+          docker compose -f docker-compose.prod.yml logs --tail 40
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, stack]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        image: [frontend, backend]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=main
+            type=sha
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.image }}/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # Skipped until there is a server. See "Deploying" in the README.
+  deploy:
+    if: vars.DEPLOY_ENABLED == 'true'
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            set -e
+            cd "${{ secrets.APP_DIR }}"
+            git pull --ff-only
+            image_prefix=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+            cat > .env <<EOF
+            POSTGRES_DB=appdb
+            POSTGRES_USER=appuser
+            POSTGRES_PASSWORD=${{ secrets.POSTGRES_PASSWORD }}
+            DATABASE_URL=postgresql://appuser:${{ secrets.POSTGRES_PASSWORD }}@db:5432/appdb
+            IMAGE_PREFIX=$image_prefix
+            EOF
+            docker compose -f docker-compose.prod.yml pull
+            docker compose -f docker-compose.prod.yml up -d --wait

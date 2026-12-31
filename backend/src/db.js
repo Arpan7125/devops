@@ -9,6 +9,11 @@ export function getPool() {
     pool = new Pool({
       connectionString: process.env.DATABASE_URL
     });
+    // Without this, losing an idle connection stops the whole process. The
+    // pool drops the lost connection and opens a new one for the next query.
+    pool.on("error", (error) => {
+      console.error("Lost a database connection:", error.message);
+    });
   }
 
   return pool;

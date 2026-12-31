@@ -12,7 +12,7 @@ export default function App() {
         const response = await fetch(`${apiBaseUrl}/health`);
         const data = await response.json();
         setStatus(data.status);
-        setVersion(data.version);
+        setVersion(data.version ?? "unknown");
       } catch (error) {
         setStatus("API unavailable");
       }
