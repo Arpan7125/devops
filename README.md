@@ -1,61 +1,64 @@
 # Full CI/CD Web App Starter
 
-This project is a simple production-style starter that demonstrates:
+[![CI/CD Pipeline](https://github.com/Arpan7125/devops/actions/workflows/ci-cd.yml/badge.svg?branch=main)](https://github.com/Arpan7125/devops/actions/workflows/ci-cd.yml)
 
-- React frontend
-- Node.js + Express backend
-- PostgreSQL database
-- Dockerized services
-- Nginx reverse proxy
-- GitHub Actions CI/CD
+A small web app with a complete delivery pipeline around it. The app only shows its own status; the point of the project is how it is tested, packaged and published.
+
+![The app reporting a healthy API and the version stored in PostgreSQL](docs/app.png)
+
+GitHub Actions took this screenshot while it tested the whole stack.
 
 ## Architecture
 
-`React -> Nginx -> Express API -> PostgreSQL`
+`Browser -> Nginx (React build) -> Express API -> PostgreSQL`
 
-## Local Run
+## Run it locally
 
-1. Copy `.env.example` to `.env`
-2. Start everything:
+You need Docker.
 
 ```bash
+cp .env.example .env
 docker compose up --build
 ```
 
-3. Open:
+- App: http://localhost
+- API health: http://localhost/api/health
 
-- Frontend: `http://localhost`
-- API health: `http://localhost/api/health`
+## The pipeline
 
-## CI/CD Flow
+Every pull request and every push to `main`:
 
-On pushes to `main` and pull requests:
+1. **test** runs the backend tests against a real PostgreSQL server, and builds the frontend.
+2. **stack** builds both images and starts them with `docker-compose.prod.yml`. It checks the page and the API through Nginx, takes the screenshot, then stops the database and checks that the app recovers when it returns.
 
-- install dependencies
-- run frontend build
-- run backend smoke checks
-- build Docker images
+Pushes to `main` also run:
 
-On pushes to `main`:
+3. **publish** pushes both images to GitHub Container Registry.
+4. **deploy** updates a Linux server over SSH. It is skipped until a server is set up.
 
-- publish images to GitHub Container Registry
-- optionally deploy to a Linux VM over SSH
+## Testing
 
-## GitHub Secrets Needed For Deployment
+With PostgreSQL running on `localhost:5432` (user and password `postgres`):
 
-- `SSH_HOST`
-- `SSH_USER`
-- `SSH_PRIVATE_KEY`
-- `APP_DIR`
-- `POSTGRES_PASSWORD`
-- `JWT_SECRET`
+```bash
+cd backend
+npm ci
+npm test
+```
 
-## Suggested Cloud Targets
+Set `TEST_DATABASE_URL` to use another server. The user must be allowed to create databases: the tests make their own and delete it afterwards.
 
-- AWS EC2
-- Azure VM
-- any Linux host with Docker and Docker Compose
+## Deploying
 
-## Production Deployment Notes
+There is no live server, so the deploy job has not been tested on one. To use it:
 
-Update `docker-compose.prod.yml` image names if you are not using the same GitHub repository path.
+1. Prepare a Linux server with Docker and Docker Compose, and clone this repository there.
+2. Let the server read the images: make the packages public, or run `docker login ghcr.io` on it.
+3. Add the repository secrets `SSH_HOST`, `SSH_USER`, `SSH_PRIVATE_KEY`, `APP_DIR` (the clone's folder) and `POSTGRES_PASSWORD`. The password becomes part of a URL, so use only letters and digits.
+4. Add the repository variable `DEPLOY_ENABLED` with the value `true`.
+
+## Known limitations
+
+- The site is served over plain HTTP. A real server needs HTTPS in front of it.
+- The frontend has no tests of its own; the stack test only checks that its page is served.
+- There are no database backups or migrations.
