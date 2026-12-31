@@ -6,118 +6,38 @@ on:
   push:
     branches: [main]
 
-env:
-  REGISTRY: ghcr.io
-  FRONTEND_IMAGE: ${{ github.repository }}/frontend
-  BACKEND_IMAGE: ${{ github.repository }}/backend
+permissions:
+  contents: read
 
 jobs:
-  ci:
+  test:
     runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm install
-
-      - name: Build frontend
-        working-directory: frontend
-        run: npm run build
-
-      - name: Install backend dependencies
-        working-directory: backend
-        run: npm install
-
-      - name: Backend smoke check
-        working-directory: backend
-        run: npm run check
+    services:
+      postgres:
+        image: postgres:16-alpine
         env:
-          DATABASE_URL: postgresql://appuser:password@localhost:5432/appdb
-
-      - name: Build frontend image
-        run: docker build -f frontend/Dockerfile -t frontend-ci .
-
-      - name: Build backend image
-        run: docker build -f backend/Dockerfile -t backend-ci .
-
-  cd:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: ci
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          node-version: 24
+      - name: Test the backend against PostgreSQL
+        working-directory: backend
+        run: npm ci && npm test
+      - name: Build the frontend
+        working-directory: frontend
+        run: npm ci && npm run build
 
-      - name: Extract Docker metadata for frontend
-        id: meta-frontend
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}
-          tags: |
-            type=raw,value=main
-            type=sha
-
-      - name: Extract Docker metadata for backend
-        id: meta-backend
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}
-          tags: |
-            type=raw,value=main
-            type=sha
-
-      - name: Build and push frontend image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: frontend/Dockerfile
-          push: true
-          tags: ${{ steps.meta-frontend.outputs.tags }}
-          labels: ${{ steps.meta-frontend.outputs.labels }}
-
-      - name: Build and push backend image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: backend/Dockerfile
-          push: true
-          tags: ${{ steps.meta-backend.outputs.tags }}
-          labels: ${{ steps.meta-backend.outputs.labels }}
-
-      - name: Deploy to server
-        uses: appleboy/ssh-action@v1.2.0
-        with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          script: |
-            cd ${{ secrets.APP_DIR }}
-            cat > .env <<'EOF'
-            POSTGRES_DB=appdb
-            POSTGRES_USER=appuser
-            POSTGRES_PASSWORD=${{ secrets.POSTGRES_PASSWORD }}
-            DATABASE_URL=postgresql://appuser:${{ secrets.POSTGRES_PASSWORD }}@db:5432/appdb
-            PORT=5000
-            JWT_SECRET=${{ secrets.JWT_SECRET }}
-            VITE_API_BASE_URL=/api
-            EOF
-            sed -i "s|ghcr.io/OWNER/REPO|${{ env.REGISTRY }}/${{ github.repository }}|g" docker-compose.prod.yml
-            docker compose -f docker-compose.prod.yml pull
-            docker compose -f docker-compose.prod.yml up -d
+  stack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cp .env.example .env
+      - run: docker compose up -d --build
+      - run: timeout 60 bash -c 'until curl -sf localhost/api/health; do sleep 2; done'
+      - if: failure()
+        run: docker compose ps -a; docker compose logs backend | tail -30
